@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Depends
+from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy import create_engine, Column, Integer, String, DateTime, Text, Boolean
@@ -6,6 +6,8 @@ from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker, Session
 from datetime import datetime
 import os
+from test_connection import test_connection
+from data_migrate import DataMigrator
 
 app = FastAPI(title="数据迁移工具后端服务")
 
@@ -35,12 +37,12 @@ class DataSource(Base):
     
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(100), index=True, unique=True, nullable=False)
-    type = Column(String(20), nullable=False)  # "mysql" 或 "sqlserver"
-    host = Column(String(100), nullable=False)
-    port = Column(Integer, nullable=False)
-    database = Column(String(100), nullable=False)
-    username = Column(String(100), nullable=False)
-    password = Column(String(100), nullable=False)
+    type = Column(String(20), nullable=False)  # "mysql"、"sqlserver" 或 "sqlite"
+    host = Column(String(100), nullable=True)
+    port = Column(Integer, nullable=True)
+    database = Column(String(200), nullable=False)
+    username = Column(String(100), nullable=True)
+    password = Column(String(100), nullable=True)
     create_time = Column(DateTime, default=datetime.utcnow)
     update_time = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -67,11 +69,11 @@ Base.metadata.create_all(bind=engine)
 class DataSourceCreate(BaseModel):
     name: str
     type: str
-    host: str
-    port: int
+    host: str | None = None
+    port: int | None = None
     database: str
-    username: str
-    password: str
+    username: str | None = None
+    password: str | None = None
 
 class DataSourceUpdate(BaseModel):
     name: str | None = None
@@ -113,8 +115,15 @@ def get_db():
 @app.post("/api/data_sources/", response_model=dict)
 def create_data_source(source: DataSourceCreate, db: Session = Depends(get_db)):
     # 检查数据源类型是否合法
-    if source.type not in ["mysql", "sqlserver"]:
-        raise HTTPException(status_code=400, detail="不支持的数据库类型，仅支持mysql和sqlserver")
+    if source.type not in ["mysql", "sqlserver", "sqlite"]:
+        raise HTTPException(status_code=400, detail="不支持的数据库类型，仅支持mysql、sqlserver和sqlite")
+    
+    # SQLite不需要host、port、username、password
+    if source.type == "sqlite":
+        source.host = None
+        source.port = None
+        source.username = None
+        source.password = None
     
     # 检查数据源名称是否已存在
     if db.query(DataSource).filter(DataSource.name == source.name).first():
@@ -235,8 +244,107 @@ def delete_migration_task(task_id: int, db: Session = Depends(get_db)):
     db.commit()
     return {"id": task_id, "message": "迁移任务删除成功"}
 
+def run_migration_task(task_id: int, db: Session):
+    """
+    后台执行数据迁移任务
+    """
+    task = db.query(MigrationTask).filter(MigrationTask.id == task_id).first()
+    if not task:
+        return
+    
+    try:
+        # 获取源和目标数据源信息
+        source = db.query(DataSource).filter(DataSource.id == task.source_id).first()
+        target = db.query(DataSource).filter(DataSource.id == task.target_id).first()
+        
+        if not source or not target:
+            task.status = "failed"
+            task.log += "\n错误: 源或目标数据源不存在"
+            db.commit()
+            return
+        
+        # 创建数据迁移器
+        migrator = DataMigrator()
+        
+        # 建立连接
+        success, message = migrator.connect(
+            source_config={
+                "type": source.type,
+                "host": source.host,
+                "port": source.port,
+                "database": source.database,
+                "username": source.username,
+                "password": source.password
+            },
+            target_config={
+                "type": target.type,
+                "host": target.host,
+                "port": target.port,
+                "database": target.database,
+                "username": target.username,
+                "password": target.password
+            }
+        )
+        
+        task.log += f"\n{message}"
+        db.commit()
+        
+        if not success:
+            task.status = "failed"
+            db.commit()
+            return
+        
+        # 解析表名
+        table_names = None
+        if task.table_names:
+            table_names = [t.strip() for t in task.table_names.split(",") if t.strip()]
+        
+        # 执行迁移
+        success, message, result = migrator.full_migration(
+            table_names=table_names,
+            migrate_structure=task.migrate_structure,
+            migrate_records=task.migrate_records
+        )
+        
+        task.log += f"\n{message}"
+        
+        # 记录迁移详情
+        if "structure" in result:
+            task.log += "\n=== 结构迁移结果 ==="
+            for item in result["structure"]["created"]:
+                task.log += f"\n✓ {item}"
+            for item in result["structure"]["skipped"]:
+                task.log += f"\n⚠️ {item}"
+        
+        if "data" in result:
+            task.log += "\n=== 数据迁移结果 ==="
+            for table_name, stats in result["data"]["migrated"].items():
+                if stats["status"] == "completed":
+                    task.log += f"\n✓ {table_name}: {stats['migrated']}/{stats['total']} 条记录"
+                else:
+                    task.log += f"\n✗ {table_name}: 迁移失败 - {stats['error']}"
+            
+            for item in result["data"]["failed"]:
+                task.log += f"\n✗ {item}"
+        
+        if success:
+            task.status = "completed"
+            task.progress = 100
+        else:
+            task.status = "failed"
+            
+        migrator.close_connections()
+        
+    except Exception as e:
+        if task:
+            task.status = "failed"
+            task.log += f"\n执行过程中发生错误: {str(e)}"
+        db.commit()
+    finally:
+        db.commit()
+
 @app.post("/api/migration_tasks/{task_id}/start", response_model=dict)
-def start_migration_task(task_id: int, db: Session = Depends(get_db)):
+def start_migration_task(task_id: int, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     task = db.query(MigrationTask).filter(MigrationTask.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="迁移任务不存在")
@@ -244,12 +352,14 @@ def start_migration_task(task_id: int, db: Session = Depends(get_db)):
     if task.status != "pending":
         raise HTTPException(status_code=400, detail="只有待执行状态的任务才能启动")
     
-    # 这里可以添加实际的数据迁移逻辑
+    # 初始化任务状态
     task.status = "running"
     task.progress = 0
     
     # 构建任务描述
     task_description = "任务已开始执行...\n"
+    task_description += f"源数据源: {task.source_id}\n"
+    task_description += f"目标数据源: {task.target_id}\n"
     if task.table_names:
         task_description += f"迁移表: {task.table_names}\n"
     else:
@@ -269,6 +379,10 @@ def start_migration_task(task_id: int, db: Session = Depends(get_db)):
     
     db.commit()
     db.refresh(task)
+    
+    # 添加后台任务
+    background_tasks.add_task(run_migration_task, task_id, db)
+    
     return {"id": task.id, "status": task.status, "progress": task.progress, "log": task.log, "message": "迁移任务已启动"}
 
 @app.post("/api/migration_tasks/{task_id}/stop", response_model=dict)
@@ -286,6 +400,20 @@ def stop_migration_task(task_id: int, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(task)
     return {"id": task.id, "status": task.status, "log": task.log, "message": "迁移任务已停止"}
+
+# 数据库连接测试API
+class ConnectionTestRequest(BaseModel):
+    type: str
+    host: str | None = None
+    port: int | None = None
+    database: str
+    username: str | None = None
+    password: str | None = None
+
+@app.post("/api/test_connection", response_model=dict)
+def test_database_connection(request: ConnectionTestRequest):
+    success, message = test_connection(request.type, request.host, request.port, request.database, request.username, request.password)
+    return {"success": success, "message": message}
 
 if __name__ == "__main__":
     import uvicorn
