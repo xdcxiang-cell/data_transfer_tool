@@ -1,5 +1,7 @@
 # Python virtual environment
 venv/
+env/
+.env
 
 # Python compiled files
 __pycache__/
@@ -9,4 +11,23 @@ __pycache__/
 
 # Database files
 *.db
+*.sqlite
 *.sqlite3
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# 日志
+logs/
+*.log
+
+# 临时文件
+*.tmp
+*.temp
+
+# macOS
+.DS_Store
